@@ -1,0 +1,451 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>几何变换矩阵验证</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      margin: 24px;
+      background: #f7f7f7;
+    }
+    .case {
+      background: white;
+      padding: 16px;
+      margin-bottom: 24px;
+      border-radius: 10px;
+      box-shadow: 0 2px 8px #0001;
+    }
+    canvas {
+      width: 600px;
+      height: 360px;
+      border: 1px solid #ccc;
+      background: #fff;
+      display: block;
+      margin-bottom: 10px;
+    }
+    pre {
+      background: #111;
+      color: #eee;
+      padding: 12px;
+      border-radius: 6px;
+      overflow-x: auto;
+    }
+  </style>
+</head>
+<body>
+
+<h1>二维齐次变换矩阵 WebGL 验证</h1>
+
+<div class="case">
+  <h2>题 1：关于直线 AB 反射</h2>
+  <canvas id="case1" width="600" height="360"></canvas>
+  <pre id="out1"></pre>
+</div>
+
+<div class="case">
+  <h2>题 2：旋转后再关于边反射</h2>
+  <canvas id="case2" width="600" height="360"></canvas>
+  <pre id="out2"></pre>
+</div>
+
+<div class="case">
+  <h2>题 3：风筝缩小、旋转、平移</h2>
+  <canvas id="case3" width="600" height="360"></canvas>
+  <pre id="out3"></pre>
+</div>
+
+<script>
+/* =========================
+   基础矩阵工具：全部按列向量数学形式写
+   点写成 [x, y, 1]^T
+========================= */
+
+function T(dx, dy) {
+  return [
+    [1, 0, dx],
+    [0, 1, dy],
+    [0, 0, 1]
+  ];
+}
+
+function R(deg) {
+  const theta = deg * Math.PI / 180;
+  const c = Math.cos(theta);
+  const s = Math.sin(theta);
+  return [
+    [c, -s, 0],
+    [s,  c, 0],
+    [0,  0, 1]
+  ];
+}
+
+function S(sx, sy) {
+  return [
+    [sx, 0,  0],
+    [0,  sy, 0],
+    [0,  0,  1]
+  ];
+}
+
+function matMul(A, B) {
+  const C = Array.from({ length: 3 }, () => [0, 0, 0]);
+  for (let i = 0; i < 3; i++) {
+    for (let j = 0; j < 3; j++) {
+      for (let k = 0; k < 3; k++) {
+        C[i][j] += A[i][k] * B[k][j];
+      }
+    }
+  }
+  return C;
+}
+
+function transformPoint(M, p) {
+  const [x, y] = p;
+  return [
+    M[0][0] * x + M[0][1] * y + M[0][2],
+    M[1][0] * x + M[1][1] * y + M[1][2]
+  ];
+}
+
+// JS 中矩阵按行写，传给 WebGL 时要转成列主序
+function toGLMat3(M) {
+  return new Float32Array([
+    M[0][0], M[1][0], M[2][0],
+    M[0][1], M[1][1], M[2][1],
+    M[0][2], M[1][2], M[2][2]
+  ]);
+}
+
+function identity() {
+  return [
+    [1, 0, 0],
+    [0, 1, 0],
+    [0, 0, 1]
+  ];
+}
+
+function fmt(p) {
+  return `(${p[0].toFixed(6)}, ${p[1].toFixed(6)})`;
+}
+
+/* =========================
+   WebGL 初始化
+========================= */
+
+function createRenderer(canvasId, worldPoints) {
+  const canvas = document.getElementById(canvasId);
+  const gl = canvas.getContext("webgl2");
+
+  if (!gl) {
+    alert("你的浏览器不支持 WebGL2");
+    return null;
+  }
+
+  const vs = `#version 300 es
+    in vec3 a_position;
+    uniform mat3 u_matrix;
+    uniform float u_pointSize;
+
+    void main() {
+      vec3 p = u_matrix * a_position;
+      gl_Position = vec4(p.xy, 0.0, 1.0);
+      gl_PointSize = u_pointSize;
+    }
+  `;
+
+  const fs = `#version 300 es
+    precision mediump float;
+    uniform vec4 u_color;
+    out vec4 outColor;
+
+    void main() {
+      outColor = u_color;
+    }
+  `;
+
+  function compileShader(type, source) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      throw new Error(gl.getShaderInfoLog(shader));
+    }
+    return shader;
+  }
+
+  const program = gl.createProgram();
+  gl.attachShader(program, compileShader(gl.VERTEX_SHADER, vs));
+  gl.attachShader(program, compileShader(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(program);
+
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    throw new Error(gl.getProgramInfoLog(program));
+  }
+
+  gl.useProgram(program);
+
+  const posLoc = gl.getAttribLocation(program, "a_position");
+  const matrixLoc = gl.getUniformLocation(program, "u_matrix");
+  const colorLoc = gl.getUniformLocation(program, "u_color");
+  const pointSizeLoc = gl.getUniformLocation(program, "u_pointSize");
+
+  const buffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.enableVertexAttribArray(posLoc);
+  gl.vertexAttribPointer(posLoc, 3, gl.FLOAT, false, 0, 0);
+
+  // 自动计算视野，把所有点放进画布
+  let xs = worldPoints.map(p => p[0]);
+  let ys = worldPoints.map(p => p[1]);
+
+  xs.push(0);
+  ys.push(0);
+
+  let minX = Math.min(...xs);
+  let maxX = Math.max(...xs);
+  let minY = Math.min(...ys);
+  let maxY = Math.max(...ys);
+
+  const padX = Math.max(1, (maxX - minX) * 0.2);
+  const padY = Math.max(1, (maxY - minY) * 0.2);
+
+  minX -= padX;
+  maxX += padX;
+  minY -= padY;
+  maxY += padY;
+
+  const sx = 2 / (maxX - minX);
+  const sy = 2 / (maxY - minY);
+  const tx = -(maxX + minX) / (maxX - minX);
+  const ty = -(maxY + minY) / (maxY - minY);
+
+  const view = [
+    [sx, 0,  tx],
+    [0,  sy, ty],
+    [0,  0,  1]
+  ];
+
+  function clear() {
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clearColor(1, 1, 1, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+  }
+
+  function draw(points, model, color, mode) {
+    const vertices = [];
+    for (const [x, y] of points) {
+      vertices.push(x, y, 1);
+    }
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(vertices), gl.STATIC_DRAW);
+
+    const mvp = matMul(view, model);
+
+    gl.uniformMatrix3fv(matrixLoc, false, toGLMat3(mvp));
+    gl.uniform4fv(colorLoc, color);
+    gl.uniform1f(pointSizeLoc, 7.0);
+
+    gl.drawArrays(mode, 0, points.length);
+  }
+
+  function drawAxes() {
+    draw([[minX, 0], [maxX, 0]], identity(), [0, 0, 0, 1], gl.LINES);
+    draw([[0, minY], [0, maxY]], identity(), [0, 0, 0, 1], gl.LINES);
+  }
+
+  return {
+    gl,
+    clear,
+    draw,
+    drawAxes
+  };
+}
+
+/* =========================
+   题 1：关于 AB 反射
+========================= */
+
+(function case1() {
+  const A = [2, 1];
+  const B = [7, 4];
+  const P1 = [4, 1];
+  const P2 = [6, 1];
+
+  const M_ref_origin = [
+    [8 / 17,  15 / 17, 0],
+    [15 / 17, -8 / 17, 0],
+    [0,       0,       1]
+  ];
+
+  const T_ref_AB = matMul(
+    matMul(T(2, 1), M_ref_origin),
+    T(-2, -1)
+  );
+
+  const Q1 = transformPoint(T_ref_AB, P1);
+  const Q2 = transformPoint(T_ref_AB, P2);
+
+  const r = createRenderer("case1", [A, B, P1, P2, Q1, Q2]);
+  const gl = r.gl;
+
+  r.clear();
+  r.drawAxes();
+
+  // 对称轴 AB
+  r.draw([A, B], identity(), [0, 0, 0, 1], gl.LINES);
+
+  // 原线段 P1P2
+  r.draw([P1, P2], identity(), [0.2, 0.2, 0.9, 1], gl.LINES);
+  r.draw([P1, P2], identity(), [0.2, 0.2, 0.9, 1], gl.POINTS);
+
+  // 反射后 Q1Q2
+  r.draw([Q1, Q2], identity(), [0.9, 0.1, 0.1, 1], gl.LINES);
+  r.draw([Q1, Q2], identity(), [0.9, 0.1, 0.1, 1], gl.POINTS);
+
+  document.getElementById("out1").textContent =
+`T_ref_AB =
+[ ${T_ref_AB[0].map(v => v.toFixed(6)).join(", ")} ]
+[ ${T_ref_AB[1].map(v => v.toFixed(6)).join(", ")} ]
+[ ${T_ref_AB[2].map(v => v.toFixed(6)).join(", ")} ]
+
+Q1 = ${fmt(Q1)}
+Q2 = ${fmt(Q2)}
+
+理论结果：
+Q1 = (50/17, 47/17)
+Q2 = (66/17, 77/17)`;
+})();
+
+/* =========================
+   题 2：先旋转，再关于旋转后的边反射
+========================= */
+
+(function case2() {
+  const P1 = [2, 1];
+  const P2 = [4, 1];
+  const P3 = [3, 2];
+
+  const T_rotate_P1 = matMul(
+    matMul(T(2, 1), R(45)),
+    T(-2, -1)
+  );
+
+  // 旋转后的 P1P3 是 x = 2，所以关于 x = 2 反射
+  const T_ref_x2 = [
+    [-1, 0, 4],
+    [0,  1, 0],
+    [0,  0, 1]
+  ];
+
+  const T_total = matMul(T_ref_x2, T_rotate_P1);
+
+  const P2_rot = transformPoint(T_rotate_P1, P2);
+  const P3_rot = transformPoint(T_rotate_P1, P3);
+
+  const P2_new = transformPoint(T_total, P2);
+  const P3_new = transformPoint(T_total, P3);
+
+  const r = createRenderer("case2", [P1, P2, P3, P2_rot, P3_rot, P2_new, P3_new]);
+  const gl = r.gl;
+
+  r.clear();
+  r.drawAxes();
+
+  // 原三角形
+  r.draw([P1, P2, P3], identity(), [0.2, 0.2, 0.9, 1], gl.LINE_LOOP);
+  r.draw([P1, P2, P3], identity(), [0.2, 0.2, 0.9, 1], gl.POINTS);
+
+  // 旋转后的虚线三角形，这里用绿色实线代替
+  r.draw([P1, P2_rot, P3_rot], identity(), [0.1, 0.6, 0.1, 1], gl.LINE_LOOP);
+
+  // 反射轴 x = 2
+  r.draw([[2, -1], [2, 4]], identity(), [0, 0, 0, 1], gl.LINES);
+
+  // 最终阴影三角形
+  r.draw([P1, P2_new, P3_new], identity(), [0.9, 0.1, 0.1, 1], gl.LINE_LOOP);
+  r.draw([P1, P2_new, P3_new], identity(), [0.9, 0.1, 0.1, 1], gl.POINTS);
+
+  document.getElementById("out2").textContent =
+`T_total =
+[ ${T_total[0].map(v => v.toFixed(6)).join(", ")} ]
+[ ${T_total[1].map(v => v.toFixed(6)).join(", ")} ]
+[ ${T_total[2].map(v => v.toFixed(6)).join(", ")} ]
+
+P2' = ${fmt(P2_new)}
+P3' = ${fmt(P3_new)}
+
+理论结果：
+P2' = (2 - sqrt(2), 1 + sqrt(2))
+P3' = (2, 1 + sqrt(2))`;
+})();
+
+/* =========================
+   题 3：风筝缩小、旋转、平移
+========================= */
+
+(function case3() {
+  const A = [10, 2];
+  const B = [9, 1];
+  const C = [9, 0];
+  const D = [11, 0];
+  const E = [11, 1];
+  const P = [10, 1];
+
+  const kite = [A, B, C, D, E];
+
+  const T_kite = matMul(
+    matMul(
+      matMul(T(3, 5), R(45)),
+      S(0.5, 0.5)
+    ),
+    T(-10, -1)
+  );
+
+  const A_new = transformPoint(T_kite, A);
+  const B_new = transformPoint(T_kite, B);
+  const C_new = transformPoint(T_kite, C);
+  const D_new = transformPoint(T_kite, D);
+  const E_new = transformPoint(T_kite, E);
+  const P_new = transformPoint(T_kite, P);
+
+  const kiteNew = [A_new, B_new, C_new, D_new, E_new];
+
+  const r = createRenderer("case3", [...kite, P, ...kiteNew, P_new]);
+  const gl = r.gl;
+
+  r.clear();
+  r.drawAxes();
+
+  // 原风筝
+  r.draw(kite, identity(), [0.2, 0.2, 0.9, 1], gl.LINE_LOOP);
+  r.draw(kite, identity(), [0.2, 0.2, 0.9, 1], gl.POINTS);
+  r.draw([P], identity(), [0, 0, 0, 1], gl.POINTS);
+
+  // 变换后风筝
+  r.draw(kiteNew, identity(), [0.9, 0.1, 0.1, 1], gl.LINE_LOOP);
+  r.draw(kiteNew, identity(), [0.9, 0.1, 0.1, 1], gl.POINTS);
+  r.draw([P_new], identity(), [0, 0, 0, 1], gl.POINTS);
+
+  document.getElementById("out3").textContent =
+`T_kite =
+[ ${T_kite[0].map(v => v.toFixed(6)).join(", ")} ]
+[ ${T_kite[1].map(v => v.toFixed(6)).join(", ")} ]
+[ ${T_kite[2].map(v => v.toFixed(6)).join(", ")} ]
+
+A' = ${fmt(A_new)}
+B' = ${fmt(B_new)}
+C' = ${fmt(C_new)}
+中心点 P' = ${fmt(P_new)}
+
+理论结果：
+A' = (3 - sqrt(2)/4, 5 + sqrt(2)/4)
+B' = (3 - sqrt(2)/4, 5 - sqrt(2)/4)
+C' = (3, 5 - sqrt(2)/2)
+P' = (3, 5)`;
+})();
+</script>
+
+</body>
+</html>

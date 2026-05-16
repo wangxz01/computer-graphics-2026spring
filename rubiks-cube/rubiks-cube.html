@@ -1,0 +1,495 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>WebGL 魔方</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  overflow: hidden;
+  background: #fba44a;
+  font-family: 'Segoe UI', system-ui, sans-serif;
+  user-select: none;
+  touch-action: none;
+}
+canvas { display: block; touch-action: none; }
+.ui {
+  position: absolute;
+  top: 20px;
+  left: 20px;
+  display: flex;
+  gap: 10px;
+  z-index: 10;
+}
+.btn {
+  padding: 10px 24px;
+  border: 2px solid rgba(0,0,0,0.15);
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 16px;
+  font-weight: 600;
+  background: rgba(255,255,255,0.9);
+  color: #c45a00;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  transition: all 0.2s;
+}
+.btn:hover { background: #fff; border-color: rgba(0,0,0,0.25); }
+.btn:active { transform: scale(0.95); }
+.moves {
+  position: absolute;
+  top: 80px;
+  left: 20px;
+  color: rgba(255,255,255,0.95);
+  font-size: 17px;
+  font-weight: 500;
+  text-shadow: 0 1px 3px rgba(0,0,0,0.2);
+  z-index: 10;
+}
+.info {
+  position: absolute;
+  bottom: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  color: rgba(255,255,255,0.85);
+  font-size: 14px;
+  text-align: center;
+  line-height: 1.8;
+  max-width: 90vw;
+  text-shadow: 0 1px 3px rgba(0,0,0,0.15);
+  z-index: 10;
+}
+</style>
+</head>
+<body>
+
+<div class="ui">
+  <button class="btn" id="scrambleBtn">打乱</button>
+  <button class="btn" id="resetBtn">重置</button>
+</div>
+<div class="moves" id="moves">步数: 0</div>
+<div class="info">
+  魔方上拖拽 → 旋转层 &nbsp;|&nbsp; 空白处拖拽 → 旋转视角 &nbsp;|&nbsp; Shift+拖拽 → 平移 &nbsp;|&nbsp; 滚轮缩放<br>
+  键盘: Q W E 横向 &nbsp;|&nbsp; A S D 纵向 &nbsp;|&nbsp; R F 整体旋转 &nbsp;(Shift 反向)
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+(() => {
+  /* ========== Colors ========== */
+  const C = {
+    R: 0xb71234, L: 0xff5800, U: 0xffffff,
+    D: 0xffd500, F: 0x009b48, B: 0x0046ad,
+    I: 0x0a0a0a,
+  };
+
+  let scene, camera, renderer;
+  let cubies = [];
+  let pivot = null;
+  let isAnimating = false;
+  let moveCount = 0;
+  const cubeOffset = new THREE.Vector3(0, 0, 0);
+
+  /* Camera orbit */
+  let camTheta = Math.PI * 0.25;
+  let camPhi = Math.PI * 0.35;
+  let camDist = 10;
+  let orbiting = false;
+  let panning = false;
+  let prevMX, prevMY;
+
+  /* Face drag */
+  let dragging = false;
+  let hitCubie = null;
+  let hitNormal = null;
+  let hitPoint = null;
+  let dragPlane = null;
+  let dragDecided = false;
+
+  /* ==================== init ==================== */
+  function init() {
+    scene = new THREE.Scene();
+    camera = new THREE.PerspectiveCamera(40, innerWidth / innerHeight, 0.1, 100);
+    updateCamera();
+
+    renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.setPixelRatio(devicePixelRatio);
+    renderer.setClearColor(0x000000, 0);
+    document.body.appendChild(renderer.domElement);
+
+    scene.add(new THREE.AmbientLight(0xffffff, 0.65));
+    const d1 = new THREE.DirectionalLight(0xffffff, 0.75);
+    d1.position.set(5, 10, 7);
+    scene.add(d1);
+    const d2 = new THREE.DirectionalLight(0xffffff, 0.3);
+    d2.position.set(-5, -3, -5);
+    scene.add(d2);
+
+    buildCube();
+
+    const cvs = renderer.domElement;
+    cvs.addEventListener('pointerdown', onDown);
+    cvs.addEventListener('pointermove', onMove);
+    cvs.addEventListener('pointerup', onUp);
+    cvs.addEventListener('pointerleave', onUp);
+    cvs.addEventListener('wheel', onWheel, { passive: false });
+
+    addEventListener('resize', onResize);
+    addEventListener('keydown', onKey);
+
+    document.getElementById('scrambleBtn').onclick = scramble;
+    document.getElementById('resetBtn').onclick = resetCube;
+
+    loop();
+  }
+
+  /* ==================== 魔方数据构建 ==================== */
+  // 构建 3×3×3 = 27 个小方块,坐标 x/y/z 各取 -1、0、1
+  // 每个小方块是一个独立的 Three.js Mesh,统一放进 cubies 数组方便后续旋转层时筛选
+  function buildCube() {
+    for (let x = -1; x <= 1; x++)
+      for (let y = -1; y <= 1; y++)
+        for (let z = -1; z <= 1; z++) {
+          const c = makeCubie(x, y, z);
+          cubies.push(c);
+          scene.add(c);
+        }
+  }
+
+  // 创建一个小方块(cubie):根据它在魔方中的坐标决定 6 个面分别用什么颜色
+  function makeCubie(x, y, z) {
+    const s = 0.92; // 边长 0.92(略小于 1),小方块之间留出黑色缝隙,视觉上更像真实魔方
+    const geo = new THREE.BoxGeometry(s, s, s);
+
+    // 底面特殊处理:如果是底面正中心那块(y=-1, x=0, z=0),贴上带文字的纹理("wxz2015" 签名)
+    // 否则按常规规则上色:朝下的面用黄色,内部面用黑色
+    const bottomMat = (y === -1 && x === 0 && z === 0) ? makeTextMat() : makeMat(y === -1 ? C.D : C.I);
+
+    // BoxGeometry 的 6 个面材质顺序固定为:+X, -X, +Y, -Y, +Z, -Z
+    // 朝外露在表面的面才上对应颜色,朝内的面用黑色 C.I(看起来就是缝隙里的暗色)
+    const mats = [
+      makeMat(x === 1 ? C.R : C.I),   // +X 面:右(Right,红色)
+      makeMat(x === -1 ? C.L : C.I),  // -X 面:左(Left,橙色)
+      makeMat(y === 1 ? C.U : C.I),   // +Y 面:上(Up,白色)
+      bottomMat,                      // -Y 面:下(Down,黄色 / 文字纹理)
+      makeMat(z === 1 ? C.F : C.I),   // +Z 面:前(Front,绿色)
+      makeMat(z === -1 ? C.B : C.I),  // -Z 面:后(Back,蓝色)
+    ];
+
+    const mesh = new THREE.Mesh(geo, mats);
+    mesh.position.set(x, y, z); // 把小方块摆到对应的网格位置上
+    return mesh;
+  }
+
+  // 创建标准 PBR 材质;内部黑色面用更高的粗糙度、零金属度,贴近哑光质感
+  // 外表彩色面用低粗糙度 + 微金属度,看起来略有反光
+  function makeMat(color) {
+    return new THREE.MeshStandardMaterial({
+      color,
+      roughness: color === C.I ? 0.9 : 0.25,
+      metalness: color === C.I ? 0.0 : 0.05,
+    });
+  }
+
+  // 生成一个带文字 "wxz2015" 的纹理材质,贴在魔方底面中心块上(类似签名)
+  // 做法:用 Canvas 2D 画一张图,再用 THREE.CanvasTexture 把它转成纹理
+  function makeTextMat() {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 256;
+    const ctx = canvas.getContext('2d');
+
+    // 先用黄色铺满底色,和 C.D(下面颜色)保持一致
+    ctx.fillStyle = '#ffd500';
+    ctx.fillRect(0, 0, 256, 256);
+
+    // 在画布正中写黑色加粗文字
+    ctx.fillStyle = '#222';
+    ctx.font = 'bold 36px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('wxz2015', 128, 128);
+
+    // 把 canvas 包成 Three.js 纹理,再包成材质返回
+    const texture = new THREE.CanvasTexture(canvas);
+    return new THREE.MeshStandardMaterial({ map: texture, roughness: 0.25, metalness: 0.05 });
+  }
+
+  /* ==================== Camera ==================== */
+  function updateCamera() {
+    camera.position.set(
+      camDist * Math.sin(camPhi) * Math.sin(camTheta),
+      camDist * Math.cos(camPhi),
+      camDist * Math.sin(camPhi) * Math.cos(camTheta),
+    );
+    camera.lookAt(0, 0, 0);
+  }
+
+  /* ==================== Pointer events ==================== */
+  function toNDC(e) {
+    return new THREE.Vector2(
+      (e.clientX / innerWidth) * 2 - 1,
+      -(e.clientY / innerHeight) * 2 + 1,
+    );
+  }
+
+  function onDown(e) {
+    if (isAnimating) return;
+    prevMX = e.clientX;
+    prevMY = e.clientY;
+
+    const rc = new THREE.Raycaster();
+    rc.setFromCamera(toNDC(e), camera);
+    const hits = rc.intersectObjects(cubies);
+
+    if (hits.length > 0) {
+      dragging = true;
+      hitCubie = hits[0].object;
+      const n = hits[0].face.normal.clone().transformDirection(hitCubie.matrixWorld);
+      hitNormal = snapAxis(n);
+      dragPlane = new THREE.Plane().setFromNormalAndCoplanarPoint(hitNormal, hits[0].point);
+      hitPoint = hits[0].point.clone();
+      dragDecided = false;
+    } else if (e.shiftKey) {
+      panning = true;
+    } else {
+      orbiting = true;
+    }
+  }
+
+  function onMove(e) {
+    if (isAnimating) return;
+    const dx = e.clientX - prevMX;
+    const dy = e.clientY - prevMY;
+
+    if (orbiting) {
+      camTheta -= dx * 0.01;
+      camPhi = clamp(camPhi - dy * 0.01, 0.15, Math.PI - 0.15);
+      updateCamera();
+      prevMX = e.clientX;
+      prevMY = e.clientY;
+    }
+
+    if (panning) {
+      const spd = 0.01;
+      cubeOffset.x += dx * spd;
+      cubeOffset.y -= dy * spd;
+      cubies.forEach(c => {
+        c.position.x += dx * spd;
+        c.position.y -= dy * spd;
+      });
+      prevMX = e.clientX;
+      prevMY = e.clientY;
+    }
+
+    if (dragging && !dragDecided) {
+      const rc = new THREE.Raycaster();
+      rc.setFromCamera(toNDC(e), camera);
+      const pt = new THREE.Vector3();
+      if (rc.ray.intersectPlane(dragPlane, pt)) {
+        const dir = pt.clone().sub(hitPoint);
+        if (dir.length() > 0.3) {
+          dir.normalize();
+          const axis = snapAxis(new THREE.Vector3().crossVectors(hitNormal, dir));
+          const pos = new THREE.Vector3();
+          hitCubie.getWorldPosition(pos);
+
+          let layer, axName;
+          if (Math.abs(axis.x) > 0.5) { layer = Math.round(pos.x - cubeOffset.x); axName = 'x'; }
+          else if (Math.abs(axis.y) > 0.5) { layer = Math.round(pos.y - cubeOffset.y); axName = 'y'; }
+          else { layer = Math.round(pos.z - cubeOffset.z); axName = 'z'; }
+
+          const d = (axis.x + axis.y + axis.z) > 0 ? 1 : -1;
+          dragDecided = true;
+          dragging = false;
+          doRotation(axName, layer, d);
+        }
+      }
+    }
+  }
+
+  function onUp() { orbiting = false; panning = false; dragging = false; }
+
+  function onWheel(e) {
+    e.preventDefault();
+    camDist = clamp(camDist + e.deltaY * 0.01, 4, 15);
+    updateCamera();
+  }
+
+  function onResize() {
+    camera.aspect = innerWidth / innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(innerWidth, innerHeight);
+  }
+
+  /* ==================== Keyboard ==================== */
+  function onKey(e) {
+    if (isAnimating) return;
+    const s = e.shiftKey ? -1 : 1;
+    switch (e.key.toLowerCase()) {
+      case 'q': doRotation('y', 1, s); break;
+      case 'w': doRotation('y', 0, s); break;
+      case 'e': doRotation('y', -1, s); break;
+      case 'a': doRotation('x', 1, -s); break;
+      case 's': doRotation('x', 0, -s); break;
+      case 'd': doRotation('x', -1, -s); break;
+      case 'r': rotateWhole('y', s); break;
+      case 'f': rotateWhole('x', -s); break;
+    }
+  }
+
+  /* ==================== Whole rotation ==================== */
+  function rotateWhole(axName, dir) {
+    if (isAnimating) return;
+    isAnimating = true;
+
+    const wp = new THREE.Object3D();
+    wp.position.copy(cubeOffset);
+    scene.add(wp);
+    cubies.forEach(c => wp.attach(c));
+
+    const target = dir * Math.PI / 2;
+    const dur = 300;
+    const t0 = performance.now();
+
+    (function step() {
+      const t = clamp((performance.now() - t0) / dur, 0, 1);
+      const ease = 1 - Math.pow(1 - t, 3);
+      wp.rotation.set(0, 0, 0);
+      if (axName === 'x') wp.rotation.x = target * ease;
+      else if (axName === 'y') wp.rotation.y = target * ease;
+      else wp.rotation.z = target * ease;
+
+      if (t < 1) {
+        requestAnimationFrame(step);
+      } else {
+        wp.rotation.set(0, 0, 0);
+        if (axName === 'x') wp.rotation.x = target;
+        else if (axName === 'y') wp.rotation.y = target;
+        else wp.rotation.z = target;
+        wp.updateMatrixWorld();
+
+        cubies.forEach(c => {
+          scene.attach(c);
+          c.position.x = Math.round(c.position.x - cubeOffset.x) + cubeOffset.x;
+          c.position.y = Math.round(c.position.y - cubeOffset.y) + cubeOffset.y;
+          c.position.z = Math.round(c.position.z - cubeOffset.z) + cubeOffset.z;
+        });
+        scene.remove(wp);
+        isAnimating = false;
+      }
+    })();
+  }
+
+  /* ==================== Core rotation ==================== */
+  function doRotation(axName, layer, dir, fast) {
+    if (isAnimating) return;
+    isAnimating = true;
+
+    const layerCubies = cubies.filter(c => {
+      const p = new THREE.Vector3();
+      c.getWorldPosition(p);
+      const v = axName === 'x' ? p.x : axName === 'y' ? p.y : p.z;
+      const off = axName === 'x' ? cubeOffset.x : axName === 'y' ? cubeOffset.y : cubeOffset.z;
+      return Math.round(v - off) === layer;
+    });
+
+    pivot = new THREE.Object3D();
+    pivot.position.copy(cubeOffset);
+    scene.add(pivot);
+    layerCubies.forEach(c => pivot.attach(c));
+
+    const target = dir * Math.PI / 2;
+    const dur = fast ? 80 : 220;
+    const t0 = performance.now();
+
+    (function step() {
+      const t = clamp((performance.now() - t0) / dur, 0, 1);
+      const ease = 1 - Math.pow(1 - t, 3);
+      pivot.rotation.set(0, 0, 0);
+      if (axName === 'x') pivot.rotation.x = target * ease;
+      else if (axName === 'y') pivot.rotation.y = target * ease;
+      else pivot.rotation.z = target * ease;
+
+      if (t < 1) {
+        requestAnimationFrame(step);
+      } else {
+        pivot.rotation.set(0, 0, 0);
+        if (axName === 'x') pivot.rotation.x = target;
+        else if (axName === 'y') pivot.rotation.y = target;
+        else pivot.rotation.z = target;
+        pivot.updateMatrixWorld();
+
+        layerCubies.forEach(c => {
+          scene.attach(c);
+          c.position.x = Math.round(c.position.x - cubeOffset.x) + cubeOffset.x;
+          c.position.y = Math.round(c.position.y - cubeOffset.y) + cubeOffset.y;
+          c.position.z = Math.round(c.position.z - cubeOffset.z) + cubeOffset.z;
+        });
+        scene.remove(pivot);
+        pivot = null;
+        isAnimating = false;
+
+        if (!fast) {
+          moveCount++;
+          document.getElementById('moves').textContent = '步数: ' + moveCount;
+        }
+      }
+    })();
+  }
+
+  /* ==================== Scramble & Reset ==================== */
+  function scramble() {
+    if (isAnimating) return;
+    const axes = ['x', 'y', 'z'];
+    const layers = [-1, 0, 1];
+    const dirs = [-1, 1];
+    const moves = Array.from({ length: 25 }, () => ({
+      ax: axes[Math.random() * 3 | 0],
+      ly: layers[Math.random() * 3 | 0],
+      dr: dirs[Math.random() * 2 | 0],
+    }));
+    moveCount = 0;
+    document.getElementById('moves').textContent = '步数: 0';
+    let i = 0;
+    (function next() {
+      if (i >= moves.length) return;
+      const m = moves[i++];
+      doRotation(m.ax, m.ly, m.dr, true);
+      const id = setInterval(() => { if (!isAnimating) { clearInterval(id); next(); } }, 20);
+    })();
+  }
+
+  function resetCube() {
+    if (isAnimating) return;
+    cubies.forEach(c => scene.remove(c));
+    cubies.length = 0;
+    cubeOffset.set(0, 0, 0);
+    buildCube();
+    moveCount = 0;
+    document.getElementById('moves').textContent = '步数: 0';
+  }
+
+  /* ==================== Helpers ==================== */
+  function snapAxis(v) {
+    const ax = Math.abs(v.x), ay = Math.abs(v.y), az = Math.abs(v.z);
+    if (ax >= ay && ax >= az) return new THREE.Vector3(Math.sign(v.x), 0, 0);
+    if (ay >= ax && ay >= az) return new THREE.Vector3(0, Math.sign(v.y), 0);
+    return new THREE.Vector3(0, 0, Math.sign(v.z));
+  }
+
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+  /* ==================== Render loop ==================== */
+  function loop() {
+    requestAnimationFrame(loop);
+    renderer.render(scene, camera);
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>
